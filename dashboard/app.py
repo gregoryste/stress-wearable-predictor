@@ -1,5 +1,6 @@
 import os
 from datetime import timezone
+from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
@@ -68,8 +69,20 @@ INTERVENCOES = {
 ICONES = {"warning": "⚠️", "error": "🚨"}
 
 
+FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
+
+
 def horario(instante):
-    return instante.astimezone(timezone.utc).strftime("%d/%m/%Y às %H:%M:%S UTC")
+    return instante.astimezone(FUSO_BRASILIA).strftime("%d/%m/%Y às %H:%M:%S (Brasília)")
+
+
+def preparar_eixo(historico):
+    # O texto mantém a data local; a escala UTC exibe a hora civil sem reconversão pelo navegador.
+    locais = pd.to_datetime(historico["Instante"], utc=True).dt.tz_convert(FUSO_BRASILIA)
+    historico["Horário de Brasília"] = locais.dt.strftime("%d/%m/%Y %H:%M:%S")
+    historico["Relógio"] = locais.dt.tz_localize(None).dt.tz_localize(timezone.utc)
+    return alt.X("Relógio:T", title="Horário de Brasília", scale=alt.Scale(type="utc"),
+                 axis=alt.Axis(format="%H:%M:%S", labelOverlap=True))
 
 
 def percentual(valor):
@@ -118,6 +131,71 @@ def exibir_predicao(predicoes):
         coluna.metric(titulo, ESTADOS.get(estado, estado.capitalize()))
         coluna.caption(f"Confiança: {percentual(probabilidade)}")
 
+def registrar_feedback(usuario, ultimo_id, ajudou):
+    try:
+        with psycopg.connect(connect_timeout=5) as conn:
+            conn.execute(
+                """
+                INSERT INTO demo.feedback_intervencoes (usuario, ultimo_id, ajudou)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (usuario, ultimo_id) DO NOTHING
+                """,
+                (usuario, ultimo_id, ajudou),
+            )
+    except psycopg.Error:
+        st.session_state["erro_feedback"] = "Não foi possível salvar a resposta"
+
+def exibir_feedback(usuario):
+    erro = st.session_state.pop("erro_feedback", None)
+    if erro:
+        st.error(erro)
+
+    try:
+        with psycopg.connect(connect_timeout=5) as conn:
+            registro = conn.execute(
+                """
+                SELECT p.ultimo_id, p.fim_janela,
+                        p.resposta->>'intervencao', f.ajudou
+                FROM demo.predicoes AS p
+                LEFT JOIN demo.feedback_intervencoes AS f
+                    USING (usuario, ultimo_id)
+                WHERE p.usuario = %s
+                    AND p.resposta->>'intervencao' <> 'nehuma'
+                ORDER BY p.fim_janela DESC, p.ultimo_id DESC
+                LIMIT 1
+                """,
+                (usuario,),
+            ).fetchone()
+    except psycopg.Error:
+       st.warning("Não foi possível consultar o retorno da intervenção.")
+       return
+
+    if registro is None:
+        return
+
+    ultimo_id, fim, codigo, ajudou = registro
+
+    st.subheader("Retorno sobre a última intervenção")
+    titulo = INTERVENCOES[codigo][1] if codigo in INTERVENCOES else codigo.replace("_", " ")
+    st.write(titulo)
+    st.caption(horario(fim))
+
+    if ajudou is not None:
+        st.success("Resposta registrada: " + ("Sim" if ajudou else "Não"))
+        return
+
+    st.write("Isso ajudou?")
+    sim, nao = st.columns(2)
+    chave = f"feedback_{usuario}_{ultimo_id}"
+
+    sim.button(
+        "Sim", key=f"{chave}_sim",
+        on_click=registrar_feedback, args=(usuario, ultimo_id, True)
+    )
+    nao.button(
+        "Não", key=f"{chave}_nao",
+        on_click=registrar_feedback, args=(usuario, ultimo_id, False)
+    )
 
 def exibir_historico(predicoes):
     if len(predicoes) < 2:
@@ -132,7 +210,7 @@ def exibir_historico(predicoes):
         }
         for fim, resposta in reversed(predicoes)
     ])
-    eixo_x = alt.X("Instante:T", title=None, axis=alt.Axis(format="%H:%M:%S", labelOverlap=True))
+    eixo_x = preparar_eixo(historico)
     eixo_y = alt.Y("Chance de estresse (%):Q", scale=alt.Scale(domain=[0, 100]))
     linha = alt.Chart(historico).mark_line(color="#888888", strokeWidth=1.5).encode(eixo_x, eixo_y)
     pontos = alt.Chart(historico).mark_circle(size=60, opacity=1).encode(
@@ -142,7 +220,7 @@ def exibir_historico(predicoes):
             scale=alt.Scale(domain=list(CORES_ESTADOS), range=list(CORES_ESTADOS.values())),
             legend=alt.Legend(orient="bottom"),
         ),
-        tooltip=[alt.Tooltip("Instante:T", format="%H:%M:%S"), "Estado:N",
+        tooltip=[alt.Tooltip("Horário de Brasília:N"), "Estado:N",
                  "Chance de estresse (%):Q", "Alerta:N"],
     )
     limiar = alt.Chart().mark_rule(strokeDash=[4, 4], color="#999999").encode(y=alt.datum(50))
@@ -151,7 +229,7 @@ def exibir_historico(predicoes):
     if not alertas.empty:
         # Faixa vermelha ao fundo em cada janela com alerta.
         camadas.insert(0, alt.Chart(alertas).mark_rule(color="#e74c3c", opacity=0.2, strokeWidth=8).encode(
-            eixo_x, tooltip=[alt.Tooltip("Instante:T", format="%H:%M:%S"), "Alerta:N"],
+            eixo_x, tooltip=[alt.Tooltip("Horário de Brasília:N"), "Alerta:N"],
         ))
 
     st.subheader("Histórico de estresse")
@@ -183,6 +261,8 @@ def painel():
 
     if FONTE == "mqtt":
         exibir_predicao(predicoes)
+        if predicoes:
+            exibir_feedback(participante)
         exibir_historico(predicoes)
     if not leituras:
         st.info("Sem leituras de temperatura para este participante.")
@@ -193,7 +273,12 @@ def painel():
     st.caption(f"Última leitura: {horario(instante)}")
     historico = pd.DataFrame(leituras[::-1], columns=["Instante", "Temperatura (°C)"])
     st.subheader("Histórico de temperatura")
-    st.line_chart(historico, x="Instante", y="Temperatura (°C)")
+    eixo_x = preparar_eixo(historico)
+    grafico = alt.Chart(historico).mark_line().encode(
+        x=eixo_x, y=alt.Y("Temperatura (°C):Q", scale=alt.Scale(zero=False)),
+        tooltip=[alt.Tooltip("Horário de Brasília:N"), alt.Tooltip("Temperatura (°C):Q")],
+    )
+    st.altair_chart(grafico, use_container_width=True)
 
 
 painel()

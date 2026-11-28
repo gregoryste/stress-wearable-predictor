@@ -20,5 +20,60 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+  api-ia:
+    build:
+      context: .
+      dockerfile: api_ia/Dockerfile
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/saude', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  dashboard:
+    build: ./dashboard
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      PGHOST: banco
+      PGDATABASE: iot
+      DASHBOARD_FONTE: "${DASHBOARD_FONTE:-exemplo}"
+      PGUSER: jackson
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Configure a senha no arquivo .env}"
+    depends_on:
+      banco:
+        condition: service_healthy
+  ingestao:
+    build:
+      context: .
+      dockerfile: ingestao/Dockerfile
+    restart: unless-stopped
+    environment:
+      PGHOST: banco
+      PGDATABASE: iot
+      PGUSER: jackson
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD no .env}"
+    depends_on:
+      banco:
+        condition: service_healthy
+      mqtt:
+        condition: service_started
+  janelas:
+    build:
+      context: .
+      dockerfile: ingestao/janelas/Dockerfile
+    restart: unless-stopped
+    environment:
+      PGHOST: banco
+      PGDATABASE: iot
+      PGUSER: jackson
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Configure a senha no .env}"
+      API_PREVER_URL: http://api-ia:8000/prever
+    depends_on:
+      banco:
+        condition: service_healthy
+      api-ia:
+        condition: service_healthy
 volumes:
   historico:
