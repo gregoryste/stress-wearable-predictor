@@ -35,8 +35,10 @@ else:
 # Últimas janelas de 60 s exibidas no histórico (2 horas em velocidade normal).
 JANELAS_HISTORICO = 120
 SQL_PREDICOES = """
-    SELECT fim_janela, resposta FROM demo.predicoes
-    WHERE usuario = %s ORDER BY fim_janela DESC, ultimo_id DESC LIMIT %s
+    SELECT fim_janela, resposta, features FROM demo.predicoes
+    WHERE usuario = %s 
+    ORDER BY fim_janela DESC, ultimo_id DESC 
+    LIMIT %s
 """
 
 ESTADOS = {"repouso": "Repouso", "estresse": "Estresse", "diversao": "Diversão"}
@@ -120,7 +122,7 @@ def exibir_predicao(predicoes):
         st.info("Aguardando a primeira predição deste participante.")
         return
 
-    fim, resposta = predicoes[0]
+    fim, resposta, _ = predicoes[0]
     st.caption(f"Fim da janela: {horario(fim)}")
     exibir_alerta(resposta)
     atual, proxima = st.columns(2)
@@ -208,7 +210,7 @@ def exibir_historico(predicoes):
             "Alerta": INTERVENCOES[resposta["intervencao"]][1]
             if resposta["intervencao"] in INTERVENCOES else "",
         }
-        for fim, resposta in reversed(predicoes)
+        for fim, resposta, _ in reversed(predicoes)
     ])
     eixo_x = preparar_eixo(historico)
     eixo_y = alt.Y("Chance de estresse (%):Q", scale=alt.Scale(domain=[0, 100]))
@@ -238,6 +240,41 @@ def exibir_historico(predicoes):
                "para o minuto seguinte; cada ponto tem a cor do estado da janela; as faixas vermelhas "
                "marcam os alertas.")
 
+def exibir_sinais_por_minuto(predicoes):
+    if not predicoes:
+        return
+
+    st.subheader("Sinais do wearable por minuto")
+
+    sinais = {
+        "Frequência cardíaca média (bpm)": "fc_media",
+        "Atividade eletrodérmica média (µS)": "eda_media",
+        "Movimento médio (g)": "movimento_media",
+    }
+    opcao = st.selectbox("Sinal", list(sinais), key="sinal_por_minuto")
+    campo = sinais[opcao]
+
+    pontos = [
+        {"Instante": fim, "Valor": features[campo]}
+        for fim, _, features in reversed(predicoes)
+        if features and features.get(campo) is not None
+    ]
+    if not pontos:
+        st.info("Ainda não há valores desse sinal nas janelas exibidas.")
+        return
+
+    historico = pd.DataFrame(pontos)
+    eixo_x = preparar_eixo(historico)
+
+    grafico = alt.Chart(historico).mark_line(point=True).encode(
+        x=eixo_x,
+        y=alt.Y("Valor:Q", title=opcao, scale=alt.Scale(zero=False)),
+        tooltip=[
+            alt.Tooltip("Horário de Brasília:N"),
+            alt.Tooltip("Valor:Q", title=opcao, format=".3~f"),
+        ],
+    )
+    st.altair_chart(grafico, use_container_width=True)
 
 @st.fragment(run_every=5 if FONTE == "mqtt" else None)
 def painel():
@@ -264,6 +301,7 @@ def painel():
         if predicoes:
             exibir_feedback(participante)
         exibir_historico(predicoes)
+        exibir_sinais_por_minuto(predicoes)
     if not leituras:
         st.info("Sem leituras de temperatura para este participante.")
         return
